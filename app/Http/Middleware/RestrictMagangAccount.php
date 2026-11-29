@@ -20,8 +20,9 @@ class RestrictMagangAccount
             abort_if($request->is('api/magang/options'), 403);
             $read = $request->isMethod('get') && ! $request->is('api/magang/pendaftaran-info');
             $write = $request->isMethod('post') && $request->is('api/magang/*/upload-nda', 'api/magang/*/kebutuhan-kampus');
+            $deleteNda = $request->isMethod('delete') && $request->is('api/magang/*/nda');
             $campusRequirement = $request->isMethod('patch') && $request->is('api/magang/*/kampus');
-            abort_unless($read || $write || $campusRequirement, 403, 'Tindakan ini hanya untuk pengelola magang.');
+            abort_unless($read || $write || $deleteNda || $campusRequirement, 403, 'Tindakan ini hanya untuk pengelola magang.');
         }
 
         if ($request->is('api/task-management/boards/*') || $request->filled('board_id')) {

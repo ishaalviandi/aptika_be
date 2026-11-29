@@ -4,6 +4,7 @@ namespace Tests\Feature\Magang;
 
 use App\Models\Bidang;
 use App\Models\Magang;
+use App\Models\MasterNda;
 use App\Models\Notification;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -34,6 +35,7 @@ class MagangWorkflowTest extends TestCase
             '2026_08_20_000004_add_bidang_id_to_users_table.php',
             '2026_08_20_000005_add_bidang_id_to_transaksi_tables.php',
             '2026_08_20_000006_add_parent_id_to_services_table.php',
+            '2026_10_01_000001_create_master_ndas_table.php',
             '2026_11_10_000001_add_workflow_to_magangs_table.php',
             '2026_11_11_000001_refine_magang_interview_workflow.php',
             '2026_11_11_000002_add_magang_accounts_and_registration_files.php',
@@ -365,7 +367,13 @@ class MagangWorkflowTest extends TestCase
     {
         config(['magang.nda_wajib_sebelum_penilaian' => true]);
         $mentor = $this->staff();
-        $p = $this->applicant(['kebutuhan_kampus' => ['aspek_penilaian' => $this->rubric()]]);
+        $p = $this->applicant([
+            'kebutuhan_kampus' => ['aspek_penilaian' => $this->rubric()],
+            'tgl_selesai_magang' => '2026-11-09',
+            'lampiran_pendaftaran' => [
+                'surat_rekomendasi' => ['nama' => 'rekomendasi.pdf', 'label' => 'Surat rekomendasi'],
+            ],
+        ]);
         $base = '/api/magang/'.$p->id;
         $this->postJson($base.'/penilaian', $this->grades($p))->assertForbidden();
         $this->patchJson($base.'/seleksi', ['status_seleksi' => 'diterima', 'jurusan_sesuai' => true])->assertOk()->assertJsonPath('data.mentor_id', $mentor->id);
@@ -375,7 +383,10 @@ class MagangWorkflowTest extends TestCase
         $this->postJson($base.'/validasi-nda')->assertUnprocessable();
         $this->postJson($base.'/upload-nda', ['nda_file' => UploadedFile::fake()->create('nda.pdf', 50, 'application/pdf')])->assertOk();
         $this->postJson($base.'/penilaian', $this->grades($p))->assertUnprocessable();
-        $this->postJson($base.'/validasi-nda')->assertOk();
+        $this->postJson($base.'/validasi-nda')->assertOk()
+            ->assertJsonPath('data.nda_validated_by', $mentor->id)
+            ->assertJsonPath('data.lampiran_pendaftaran.0.jenis', 'surat_rekomendasi')
+            ->assertJsonPath('data.lampiran_pendaftaran.0.label', 'Surat rekomendasi');
         $this->postJson($base.'/penilaian', ['format_penilaian' => 'Contoh', 'penilaian' => [['nilai' => 'A']], 'kampus_perlu_input' => false, 'kampus_sudah_input' => false])->assertUnprocessable();
         $this->postJson($base.'/penilaian', $this->grades($p))->assertOk();
         $this->postJson($base.'/pengesahan')->assertForbidden();
@@ -391,6 +402,100 @@ class MagangWorkflowTest extends TestCase
             'magang_id' => $p->id,
             'type' => 'MAGANG_CERTIFICATE_FINALIZED',
         ]);
+    }
+
+    public function test_certificate_requires_completed_period_approved_nda_and_assessment(): void
+    {
+        config(['magang.nda_wajib_sebelum_penilaian' => false]);
+        $admin = $this->staff('TEST', 'admin');
+        $participant = $this->applicant([
+            'status_seleksi' => 'diterima',
+            'mentor_id' => $admin->id,
+            'tgl_selesai_magang' => '2026-11-09',
+            'dinilai_at' => now(),
+        ]);
+        $submitCertificate = fn (string $number) => $this->postJson('/api/magang/'.$participant->id.'/pengesahan', [
+            'nomor_sertifikat' => $number,
+            'sertifikat_file' => UploadedFile::fake()->create('sertifikat.pdf', 50, 'application/pdf'),
+        ]);
+
+        $submitCertificate('RESMI/NO-NDA')->assertUnprocessable()
+            ->assertJsonPath('message', 'NDA harus disetujui sebelum sertifikat diterbitkan.');
+
+        $participant->update(['nda_validated_at' => now(), 'nda_file' => 'nda-file/nda.pdf']);
+        $participant->update(['tgl_selesai_magang' => '2026-11-11']);
+        $submitCertificate('RESMI/ONGOING')->assertUnprocessable()
+            ->assertJsonPath('message', 'Periode magang belum selesai.');
+
+        $participant->update(['tgl_selesai_magang' => '2026-11-09', 'dinilai_at' => null]);
+        $submitCertificate('RESMI/NO-ASSESSMENT')->assertUnprocessable()
+            ->assertJsonPath('message', 'Selesaikan penilaian peserta terlebih dahulu.');
+    }
+
+    public function test_certificate_draft_can_be_published_on_the_last_day_of_the_period(): void
+    {
+        $admin = $this->staff('TEST', 'admin');
+        $participant = $this->applicant([
+            'status_seleksi' => 'diterima',
+            'mentor_id' => $admin->id,
+            'tgl_selesai_magang' => '2026-11-10',
+            'nda_file' => 'nda-file/nda.pdf',
+            'nda_validated_at' => now(),
+            'dinilai_at' => now(),
+        ]);
+
+        $this->assertSame('Selesai magang', $participant->fresh()->status_magang);
+        $this->postJson('/api/magang/'.$participant->id.'/sertifikat-draf', [
+            'sertifikat_file' => UploadedFile::fake()->create('sertifikat.pdf', 50, 'application/pdf'),
+        ])->assertOk()
+            ->assertJsonPath('data.status_magang', 'Selesai magang')
+            ->assertJsonPath('data.disahkan_at', null);
+    }
+
+    public function test_published_draft_is_available_to_participant_until_replaced_by_official_certificate(): void
+    {
+        $mentor = $this->staff();
+        $participantAccount = User::factory()->create([
+            'role' => 'user',
+            'bidang_id' => $mentor->bidang_id,
+            'is_active' => 1,
+            'is_magang' => true,
+        ]);
+        $participant = $this->applicant([
+            'status_seleksi' => 'diterima',
+            'mentor_id' => $mentor->id,
+            'user_id' => $participantAccount->id,
+            'tgl_selesai_magang' => '2026-11-09',
+            'nda_file' => 'nda-file/signed.pdf',
+            'nda_validated_at' => now(),
+            'dinilai_at' => now(),
+        ]);
+        $url = '/api/magang/'.$participant->id;
+
+        $this->postJson($url.'/sertifikat-draf', [
+            'sertifikat_file' => UploadedFile::fake()->create('sertifikat.pdf', 50, 'application/pdf'),
+        ])->assertOk()
+            ->assertJsonPath('data.disahkan_at', null)
+            ->assertJsonPath('data.sertifikat', 'Belum menerima');
+        $draftPath = $participant->fresh()->sertifikat_file;
+        Storage::disk('public')->assertExists($draftPath);
+        $this->postJson($url.'/sertifikat-draf', [
+            'sertifikat_file' => UploadedFile::fake()->create('sertifikat.pdf', 50, 'application/pdf'),
+        ])->assertUnprocessable()->assertJsonPath('message', 'Sertifikat sudah diterbitkan.');
+
+        $this->actingAs($participantAccount, 'sanctum');
+        $participantResponse = $this->getJson($url)->assertOk();
+        $this->assertStringContainsString('api/storage/sertifikat-magang/', $participantResponse->json('data.sertifikat_file'));
+        $this->postJson($url.'/sertifikat-draf', [
+            'sertifikat_file' => UploadedFile::fake()->create('sertifikat.pdf', 50, 'application/pdf'),
+        ])->assertForbidden();
+
+        $this->staff('TEST', 'admin');
+        $this->postJson($url.'/pengesahan', [
+            'nomor_sertifikat' => 'RESMI/UPGRADE/2026',
+            'sertifikat_file' => UploadedFile::fake()->create('sertifikat-resmi.pdf', 50, 'application/pdf'),
+        ])->assertOk()->assertJsonPath('data.sertifikat', 'Sudah menerima');
+        Storage::disk('public')->assertMissing($draftPath);
     }
 
     public function test_rating_pending_notifications_are_sent_once_to_mentor_and_aptika_admin(): void
@@ -459,6 +564,31 @@ class MagangWorkflowTest extends TestCase
         ])->assertOk();
         $this->assertNull($p->fresh()->nda_validated_at);
         $this->postJson('/api/magang/'.$p->id.'/penilaian', $this->grades($p))->assertUnprocessable();
+    }
+
+    public function test_intern_can_delete_their_nda_and_deletion_clears_approval(): void
+    {
+        $this->staff();
+        $participant = $this->applicant();
+        $this->patchJson('/api/magang/'.$participant->id.'/seleksi', [
+            'status_seleksi' => 'diterima',
+            'jurusan_sesuai' => true,
+        ])->assertOk();
+        $this->postJson('/api/magang/'.$participant->id.'/upload-nda', [
+            'nda_file' => UploadedFile::fake()->create('nda.pdf', 50, 'application/pdf'),
+        ])->assertOk();
+        $this->postJson('/api/magang/'.$participant->id.'/validasi-nda')->assertOk();
+
+        $path = $participant->fresh()->nda_file;
+        $intern = User::findOrFail($participant->fresh()->user_id);
+        $this->actingAs($intern, 'sanctum');
+        $this->deleteJson('/api/magang/'.$participant->id.'/nda')->assertOk();
+
+        $this->assertNull($participant->fresh()->nda_file);
+        $this->assertNull($participant->fresh()->nda_validated_at);
+        $this->assertFalse(Storage::disk('public')->exists($path));
+
+        $this->deleteJson('/api/magang/'.$participant->id.'/nda')->assertUnprocessable();
     }
 
     public function test_quota_uses_concurrent_peak_and_not_sum_of_all_overlapping_applicants(): void
@@ -542,8 +672,9 @@ class MagangWorkflowTest extends TestCase
         $this->postJson($base, $data)->assertOk()->assertJsonPath('data.status', 'disahkan');
         $this->postJson($base, ['jenis' => 'penerimaan', 'status' => 'diproses'])->assertUnprocessable();
         $this->postJson($base, ['jenis' => 'penilaian', 'status' => 'diproses'])->assertUnprocessable();
+        $this->postJson($base, ['jenis' => 'selesai', 'status' => 'diproses'])->assertUnprocessable();
         $this->staff('OTHER');
-        $this->postJson($base, ['jenis' => 'selesai', 'status' => 'diproses'])->assertNotFound();
+        $this->postJson($base, ['jenis' => 'penerimaan', 'status' => 'diproses'])->assertNotFound();
     }
 
     public function test_reminders_are_editable_and_continue_for_pending_documents_after_grading(): void
@@ -558,9 +689,10 @@ class MagangWorkflowTest extends TestCase
         $this->patchJson($base.'/pengingat', ['pengingat_hari' => [3, 3]])->assertUnprocessable();
         $this->travelTo(now('Asia/Jakarta')->setDate(2026, 11, 24));
         $this->postJson($base.'/penilaian', $this->grades($p))->assertOk();
+        $this->assertDatabaseMissing('magang_dokumens', ['magang_id' => $p->id, 'jenis' => 'selesai']);
         $message = $this->getJson($base)->json('data.pengingat');
         $this->assertStringContainsString('sertifikat', $message);
-        $this->assertStringContainsString('surat selesai', $message);
+        $this->assertStringNotContainsString('surat selesai', $message);
     }
 
     public function test_only_participant_sets_campus_requirements_and_assigned_mentor_confirms_completion(): void
@@ -662,6 +794,37 @@ class MagangWorkflowTest extends TestCase
         $me = $this->getJson('/api/me')->assertOk()->assertJsonPath('user.is_magang', true);
         $enabled = collect($me->json('services'))->where('is_enabled', true)->pluck('code')->sort()->values()->all();
         $this->assertSame(['MAGANG', 'MANAJEMEN_TUGAS'], $enabled);
+    }
+
+    public function test_intern_can_read_the_single_active_magang_nda_master_template(): void
+    {
+        $this->staff();
+        $participant = $this->applicant();
+        $this->patchJson('/api/magang/'.$participant->id.'/seleksi', [
+            'status_seleksi' => 'diterima',
+            'jurusan_sesuai' => true,
+        ])->assertOk();
+        $intern = User::findOrFail($participant->fresh()->user_id);
+        $this->actingAs($intern, 'sanctum');
+
+        $this->getJson('/api/magang/nda-template')->assertOk()
+            ->assertJsonPath('data.judul', 'Perjanjian Kerahasiaan (NDA) Peserta Magang / PKL')
+            ->assertJsonPath('data.nama_pihak_pertama', 'Dian Istanti, S.Sos, MAP')
+            ->assertJsonPath('data.nip_pihak_pertama', '19690519 199803 2 001')
+            ->assertJsonPath('data.jabatan_pihak_pertama', 'Kepala Bidang Aplikasi Informatika')
+            ->assertJsonPath('data.klausul_perjanjian', 'Menjaga seluruh kerahasiaan data, source code aplikasi, arsitektur sistem, kredensial, dan dokumen teknis Pemerintah Provinsi Jawa Barat selama dan sesudah masa magang.');
+
+        $this->getJson('/api/master/nda')->assertForbidden();
+
+        MasterNda::create([
+            'judul' => 'Perjanjian NDA Peserta PKL',
+            'nama_pihak_pertama' => 'Pejabat Kedua',
+            'is_active' => true,
+        ]);
+        $this->getJson('/api/magang/nda-template')->assertStatus(409);
+
+        MasterNda::where('is_active', true)->update(['is_active' => false]);
+        $this->getJson('/api/magang/nda-template')->assertNotFound();
     }
 
     public function test_registration_documents_are_required_private_and_only_downloadable_by_authorized_users(): void

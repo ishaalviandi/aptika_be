@@ -93,7 +93,7 @@ class Magang extends Model
             return 'Belum mulai';
         }
 
-        if ($today > $end) {
+        if ($today >= $end) {
             return 'Selesai magang';
         }
 

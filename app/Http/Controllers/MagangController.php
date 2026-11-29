@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\Magang;
+use App\Models\MasterNda;
 use App\Models\User;
 use App\Services\TaskManagement\NotificationService;
 use Carbon\Carbon;
@@ -18,6 +19,40 @@ class MagangController extends Controller
 {
     public function __construct(private NotificationService $notificationService)
     {
+    }
+
+    public function ndaTemplate()
+    {
+        $templates = MasterNda::query()
+            ->where('is_active', true)
+            ->where(function ($query) {
+                $query->whereRaw('LOWER(judul) LIKE ?', ['%peserta%'])
+                    ->where(function ($audienceQuery) {
+                        $audienceQuery->whereRaw('LOWER(judul) LIKE ?', ['%magang%'])
+                            ->orWhereRaw('LOWER(judul) LIKE ?', ['%pkl%']);
+                    });
+            })
+            ->orderByDesc('id')
+            ->get();
+
+        if ($templates->isEmpty()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Template master NDA peserta magang yang aktif belum tersedia.',
+            ], 404);
+        }
+
+        if ($templates->count() > 1) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Terdapat lebih dari satu template master NDA peserta magang yang aktif. Nonaktifkan template lainnya.',
+            ], 409);
+        }
+
+        return response()->json([
+            'success' => true,
+            'data' => $templates->first(),
+        ]);
     }
 
     /**
@@ -295,6 +330,39 @@ class MagangController extends Controller
         });
     }
 
+    public function deleteNda(Request $request, $id)
+    {
+        abort_unless($request->user()->is_magang, 403, 'Hanya peserta magang yang dapat menghapus NDA.');
+
+        return DB::transaction(function () use ($request, $id) {
+            $magang = Magang::whereKey($id)
+                ->where('user_id', $request->user()->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            abort_unless($magang->status_seleksi === 'diterima' && ! $magang->disahkan_at, 422,
+                'NDA hanya dapat dihapus setelah peserta diterima dan sebelum dokumen akhir disahkan.');
+            abort_unless($magang->nda_file, 422, 'Tidak ada dokumen NDA yang dapat dihapus.');
+
+            if (Storage::disk('public')->exists($magang->nda_file)) {
+                abort_unless(Storage::disk('public')->delete($magang->nda_file), 500,
+                    'Dokumen NDA gagal dihapus dari penyimpanan.');
+            }
+
+            $magang->update([
+                'nda_file' => null,
+                'nda_validated_at' => null,
+                'nda_validated_by' => null,
+            ]);
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Dokumen NDA berhasil dihapus.',
+                'data' => ['nda_file' => null],
+            ]);
+        });
+    }
+
     /**
      * DELETE
      */
@@ -356,9 +424,6 @@ class MagangController extends Controller
         }
         if (! $magang->disahkan_at) {
             $pending[] = 'sertifikat';
-        }
-        if (! $magang->dokumens->contains(fn ($d) => $d->jenis === 'selesai' && $d->status === 'disahkan')) {
-            $pending[] = 'surat selesai';
         }
         if ($magang->kampus_perlu_input && ! $magang->kampus_sudah_input) {
             $pending[] = 'input atau dokumen kampus';
@@ -561,7 +626,7 @@ class MagangController extends Controller
                 'Unggah NDA yang telah ditandatangani sebelum validasi.');
             $magang->update(['nda_validated_at' => now(), 'nda_validated_by' => $request->user()->id]);
 
-            return response()->json(['success' => true, 'data' => $magang]);
+            return response()->json(['success' => true, 'data' => $this->serializeMagang($magang)]);
         });
     }
 
@@ -624,7 +689,6 @@ class MagangController extends Controller
             ]);
             $gradeChanged = true;
             $magang->dokumens()->where('jenis', 'penilaian')->update(['status' => 'perlu_revisi']);
-            $magang->dokumens()->firstOrCreate(['jenis' => 'selesai'], ['status' => 'diproses', 'dicatat_oleh' => $request->user()->id]);
 
             return $magang;
         });
@@ -632,6 +696,28 @@ class MagangController extends Controller
         if ($gradeChanged) {
             $this->notificationService->notifyMagangRatingSubmitted($magang, $request->user());
         }
+
+        return response()->json(['success' => true, 'data' => $this->serializeMagang($magang)]);
+    }
+
+    public function terbitkanDrafSertifikat(Request $request, $id)
+    {
+        $magang = Magang::findOrFail($id);
+        $this->authorizeStaff($request, $magang);
+        $data = $request->validate([
+            'sertifikat_file' => 'required|file|mimes:pdf|max:10240',
+        ]);
+        $magang = DB::transaction(function () use ($request, $id, $data) {
+            $magang = Magang::whereKey($id)->lockForUpdate()->firstOrFail();
+            $this->authorizeStaff($request, $magang);
+            $this->assertCertificateRequirements($magang);
+            abort_if($magang->sertifikat_file, 422, 'Sertifikat sudah diterbitkan.');
+
+            $data['sertifikat_file'] = $request->file('sertifikat_file')->store('sertifikat-magang', 'public');
+            $magang->update($data);
+
+            return $magang;
+        });
 
         return response()->json(['success' => true, 'data' => $this->serializeMagang($magang)]);
     }
@@ -645,22 +731,37 @@ class MagangController extends Controller
             'nomor_sertifikat' => 'required|string|max:255|unique:magangs,nomor_sertifikat,'.$magang->id,
             'sertifikat_file' => 'required|file|mimes:pdf|max:10240',
         ]);
-        $magang = DB::transaction(function () use ($request, $id, $data) {
+        $previousCertificateFile = null;
+        $magang = DB::transaction(function () use ($request, $id, $data, &$previousCertificateFile) {
             $magang = Magang::whereKey($id)->lockForUpdate()->firstOrFail();
-            abort_unless($magang->status_seleksi === 'diterima' && $magang->dinilai_at, 422, 'Selesaikan penilaian peserta terlebih dahulu.');
-            if (config('magang.nda_wajib_sebelum_penilaian')) {
-                abort_unless($magang->nda_validated_at, 422, 'Konfigurasi saat ini mensyaratkan validasi NDA.');
-            }
+            abort_unless($magang->status_seleksi === 'diterima', 422, 'Peserta belum diterima.');
+            $this->assertCertificateRequirements($magang);
             abort_if($magang->disahkan_at, 422, 'Sertifikat sudah disahkan.');
+            $previousCertificateFile = $magang->sertifikat_file;
             $data['sertifikat_file'] = $request->file('sertifikat_file')->store('sertifikat-magang', 'public');
             $magang->update([...$data, 'disahkan_at' => now(), 'disahkan_by' => $request->user()->id, 'sertifikat' => 'Sudah menerima']);
 
             return $magang;
         });
 
+        if ($previousCertificateFile && $previousCertificateFile !== $magang->sertifikat_file) {
+            Storage::disk('public')->delete($previousCertificateFile);
+        }
         $this->notificationService->notifyMagangCertificateFinalized($magang, $request->user());
 
         return response()->json(['success' => true, 'data' => $magang]);
+    }
+
+    private function assertCertificateRequirements(Magang $magang): void
+    {
+        abort_unless($magang->status_seleksi === 'diterima', 422, 'Peserta belum diterima.');
+        abort_unless(
+            $magang->tgl_selesai_magang && now('Asia/Jakarta')->toDateString() >= $magang->tgl_selesai_magang->toDateString(),
+            422,
+            'Periode magang belum selesai.'
+        );
+        abort_unless($magang->nda_validated_at, 422, 'NDA harus disetujui sebelum sertifikat diterbitkan.');
+        abort_unless($magang->dinilai_at, 422, 'Selesaikan penilaian peserta terlebih dahulu.');
     }
 
     private function serializeMagang(Magang $magang): array
@@ -736,7 +837,7 @@ class MagangController extends Controller
     public function dokumen(Request $request, $id)
     {
         $data = $request->validate([
-            'jenis' => ['required', Rule::in(['penerimaan', 'selesai', 'penilaian'])],
+            'jenis' => ['required', Rule::in(['penerimaan', 'penilaian'])],
             'status' => ['required', Rule::in(['diproses', 'disahkan'])],
             'nomor' => 'required_if:status,disahkan|nullable|string|max:255',
             'pengesah' => 'required_if:status,disahkan|nullable|string|max:255',
@@ -747,7 +848,7 @@ class MagangController extends Controller
         return DB::transaction(function () use ($request, $id, $data) {
             $magang = Magang::whereKey($id)->lockForUpdate()->firstOrFail();
             $this->authorizeStaff($request, $magang);
-            abort_unless($magang->status_seleksi === 'diterima', 422, 'Surat hanya dapat diproses untuk peserta diterima.');
+            abort_unless($magang->status_seleksi === 'diterima', 422, 'Dokumen hanya dapat diproses untuk peserta diterima.');
             if ($data['status'] === 'disahkan') {
                 abort_unless($request->user()->role === 'admin', 403, 'Pencatatan dokumen disahkan dilakukan admin berdasarkan dokumen resmi.');
                 if ($data['jenis'] !== 'penerimaan') {

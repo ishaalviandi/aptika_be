@@ -1410,7 +1410,9 @@ Route::middleware(['auth:sanctum', 'active', 'magang.access'])->group(function (
                 'magang/{id}/upload-nda',
                 [MagangController::class, 'uploadNda']
             );
+            Route::delete('magang/{id}/nda', [MagangController::class, 'deleteNda']);
 
+            Route::get('magang/nda-template', [MagangController::class, 'ndaTemplate']);
             Route::get('magang/{id}/foto', [MagangController::class, 'foto']);
             Route::get('magang/{id}/lampiran/{jenis}', [MagangController::class, 'lampiran']);
             Route::get('magang/options', [MagangController::class, 'options']);
@@ -1424,6 +1426,7 @@ Route::middleware(['auth:sanctum', 'active', 'magang.access'])->group(function (
             Route::patch('magang/{id}/seleksi', [MagangController::class, 'seleksi']);
             Route::post('magang/{id}/validasi-nda', [MagangController::class, 'validasiNda']);
             Route::post('magang/{id}/penilaian', [MagangController::class, 'penilaian']);
+            Route::post('magang/{id}/sertifikat-draf', [MagangController::class, 'terbitkanDrafSertifikat']);
             Route::post('magang/{id}/pengesahan', [MagangController::class, 'pengesahan']);
 
             Route::apiResource(
