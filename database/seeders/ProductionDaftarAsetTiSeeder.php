@@ -89,7 +89,10 @@ class ProductionDaftarAsetTiSeeder extends Seeder
             ],
         ];
 
-        DB::transaction(function () use ($targetAssets) {
+        // user_id nullable; jangan hardcode id yang mungkin tidak ada di produksi
+        $userId = \App\Models\User::query()->orderBy('id')->value('id');
+
+        DB::transaction(function () use ($targetAssets, $userId) {
             $bidangId = 3; // Bidang Aplikasi Informatika (APTIKA)
 
             foreach ($targetAssets as $row) {
@@ -115,7 +118,7 @@ class ProductionDaftarAsetTiSeeder extends Seeder
 
                 DaftarAsetTi::create([
                     'bidang_id'                 => $bidangId,
-                    'user_id'                   => 1,
+                    'user_id'                   => $userId,
                     'kode'                      => $row['kode'],
                     'nama_aset'                 => $row['nama_aset'],
                     'nama_aset_id'              => $namaAsetId,
